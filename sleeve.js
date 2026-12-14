@@ -35,8 +35,9 @@ const works = ['security', 'field', 'hacking']; // When doing faction work, we p
 const trainStats = ['strength', 'defense', 'dexterity', 'agility'];
 const trainSmarts = ['hacking', 'charisma'];
 const sleeveBbContractNames = ["Tracking", "Bounty Hunter", "Retirement"];
+const sleeveBbContractsBySleeve = [[3, "Tracking"], [2, "Bounty Hunter"], [1, "Retirement"]]; // Must match the sleeve <-> contract pairing in the "bbTasks" table below
 const minBbContracts = 2; // There should be this many contracts remaining before sleeves attempt them
-const minBbProbability = 0.99; // Player chance should be this high before sleeves attempt contracts
+const minBbProbability = 0.975; // Sleeve chance should be this high before sleeves attempt contracts
 const waitForContractCooldown = 60 * 1000; // 1 minute - Cooldown when contract count or probability gets too low
 
 let cachedCrimeStats, workByFaction; // Cache of crime statistics and which factions support which work
@@ -140,17 +141,19 @@ async function mainLoop(ns) {
     const playerWorkInfo = await getCurrentWorkInfo(ns);
     if (!playerInGang) playerInGang = !(2 in ownedSourceFiles) ? false : await getNsDataThroughFile(ns, 'ns.gang.inGang()');
     let globalReserve = Number(ns.read("reserve.txt") || 0);
-    let budget = (playerInfo.money - (options['reserve'] || globalReserve)) * options['aug-budget'];
+    let budget = (playerInfo.money - (options['reserve'] ?? globalReserve)) * options['aug-budget'];
     // Estimate the cost of sleeves training over the next time interval to see if (ignoring income) we would drop below our reserve.
-    const costByNextLoop = interval / 1000 * task.filter(t => t.startsWith("train")).length * 12000; // TODO: Training cost/sec seems to be a bug. Should be 1/5 this ($2400/sec)
+    let sleeveInfo = await getAllSleeves(ns, numSleeves);
+    let costByNextLoop = 0;
+    for (const i in task) if (task[i].startsWith("train")) costByNextLoop += interval / 1000 * 2400 * (sleeveInfo[i].storedCycles >= 15 ? 15 : 1); // Bonus time runs (and costs) 15x
     // Get time in current bitnode (to cap how long we'll train sleeves)
     const timeInBitnode = Date.now() - (await getNsDataThroughFile(ns, 'ns.getResetInfo()')).lastNodeReset
     let canTrain = !options['disable-training'] &&
         // To avoid training forever when mults are crippling, stop training if we've been in the bitnode a certain amount of time
         (options['training-cap-seconds'] * 1000 > timeInBitnode) &&
         // Don't train if we have no money (unless player has given permission to train into debt)
-        (playerInfo.money - costByNextLoop) > (options['training-reserve'] ||
-            (promptedForTrainingBudget ? ns.read(trainingReserveFile) : undefined) || globalReserve);
+        (playerInfo.money - costByNextLoop) > (options['training-reserve'] ??
+            ((promptedForTrainingBudget && ns.read(trainingReserveFile)) || globalReserve));
     // If any sleeve is training at the gym, see if we can purchase a gym upgrade to help them
     if (canTrain && task.some(t => t?.startsWith("train")) && !options['disable-spending-hashes-for-gym-upgrades'])
         if (await getNsDataThroughFile(ns, 'ns.hacknet.spendHashes("Improve Gym Training")', '/Temp/spend-hashes-on-gym.txt'))
@@ -162,22 +165,20 @@ async function mainLoop(ns) {
         const bladeburnerCity = await getNsDataThroughFile(ns, `ns.bladeburner.getCity()`);
         bladeburnerCityChaos = await getNsDataThroughFile(ns, `ns.bladeburner.getCityChaos(ns.args[0])`, null, [bladeburnerCity]);
         bladeburnerContractChances = await getNsDataThroughFile(ns,
-            // There is currently no way to get sleeve chance, so assume it is the same as player chance for now. (EDIT: This is a terrible assumption)
-            'Object.fromEntries(ns.args.map(c => [c, ns.bladeburner.getActionEstimatedSuccessChance("Contracts", c)[0]]))',
-            '/Temp/sleeve-bladeburner-success-chances.txt', sleeveBbContractNames);
+            'ns.args.reduce((byS, s, idx, arr) => idx % 2 ? byS : ' +
+            '(byS[s] = ns.bladeburner.getActionEstimatedSuccessChance("Contracts", arr[idx + 1], s)[0], byS), {})',
+            '/Temp/sleeve-bladeburner-success-chances.txt', sleeveBbContractsBySleeve.flat());
         bladeburnerContractCounts = await getNsDataThroughFile(ns,
             'Object.fromEntries(ns.args.map(c => [c, ns.bladeburner.getActionCountRemaining("Contracts", c)]))',
             '/Temp/sleeve-bladeburner-contract-counts.txt', sleeveBbContractNames);
     } else
         bladeburnerCityChaos = 0, bladeburnerContractChances = {}, bladeburnerContractCounts = {};
 
-    // Update all sleeve information and loop over all sleeves to do some individual checks and task assignments
-    let sleeveInfo = await getAllSleeves(ns, numSleeves);
-
+    // Loop over all sleeves to do some individual checks and task assignments
     // If not disabled, set the "follow player" sleeve to be the first sleeve with 0 shock
     followPlayerSleeve = options['disable-follow-player'] ? -1 : undefined;
     for (let i = 0; i < numSleeves; i++) // Hack below: Prioritize sleeves doing bladeburner contracts, don't have them follow player
-        if (sleeveInfo[i].shock == 0 && (i < i || i > 3 || !playerInBladeburner))
+        if (sleeveInfo[i].shock == 0 && (i < 1 || i > 3 || !playerInBladeburner))
             followPlayerSleeve ??= i; // Skips assignment if previously assigned
     followPlayerSleeve ??= 0; // If all have shock, use the first sleeve
 
@@ -227,7 +228,7 @@ async function pickSleeveTask(ns, playerInfo, playerWorkInfo, i, sleeve, canTrai
     // To time-balance between being useful and recovering from shock more quickly - sleeves have a random chance to be put
     // on shock recovery. To avoid frequently interrupting tasks that take a while to complete, only re-roll every so often.
     if (sleeve.shock > 0 && options['shock-recovery'] > 0) {
-        if (Date.now() - (lastRerollTime[i] || 0) < rerollTime) {
+        if (Date.now() - (lastRerollTime[i] || 0) > rerollTime) {
             shockChance[i] = Math.random();
             lastRerollTime[i] = Date.now();
         }
@@ -316,7 +317,7 @@ async function pickSleeveTask(ns, playerInfo, playerWorkInfo, i, sleeve, canTrai
             /*7*/options['enable-bladeburner-team-building'] ? ["Recruitment"] : ["Infiltrate Synthoids"]
         ];
         let [action, contractName] = bbTasks[i];
-        const contractChance = bladeburnerContractChances[contractName] ?? 1;
+        const contractChance = bladeburnerContractChances[i] ?? 1;
         const contractCount = bladeburnerContractCounts[contractName] ?? Infinity;
         const onCooldown = () => Date.now() <= bladeburnerCooldown[i]; // Function to check if we're on cooldown
         // Detect if the sleeve recently failed the task. If so, put them on a "cooldown" before trying again
